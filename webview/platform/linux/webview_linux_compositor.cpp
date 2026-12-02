@@ -43,6 +43,7 @@
 
 #include <wayland-server-core.h>
 #include <qwayland-server-cursor-shape-v1.h>
+#include <qwayland-server-fractional-scale-v1.h>
 
 #include <cmath>
 #include <ranges>
@@ -210,10 +211,8 @@ using SurfaceSeeds = base::flat_map<
 		return QPixmap();
 	}
 	const auto source = SourceRect(surface);
-	const auto ratio = std::max(
-		int(std::round(source.width() / size.width())),
-		1);
-	const auto content = size * ratio;
+	const auto ratio = std::max(source.width() / size.width(), 1.);
+	const auto content = (QSizeF(size) * ratio).toSize();
 	const auto cropped = (visible < 1.);
 	const auto frame = cropped
 		? (QSizeF(content) * visible).toSize()
@@ -243,6 +242,11 @@ using SurfaceSeeds = base::flat_map<
 
 [[nodiscard]] qreal UnitScale(qreal ratio) {
 	return OutputScale(ratio) / ratio;
+}
+
+// Qt moves what rounding drops from the scale factor into the DPI
+[[nodiscard]] qreal DpiScale(qreal dpi) {
+	return dpi / style::BaseDpi();
 }
 
 template <typename Value, typename Signal>
@@ -285,6 +289,7 @@ public:
 		not_null<QWaylandSurface*> surface,
 		QWaylandOutput *output,
 		Fn<void()> update,
+		Fn<void(not_null<QWaylandSurface*>)> added,
 		const SurfaceSeeds *seeds);
 
 	[[nodiscard]] QWaylandSurface *surface() const;
@@ -293,6 +298,8 @@ public:
 	void enumerate(
 		const Fn<void(not_null<SurfaceNode*>, QPoint)> &callback,
 		QPoint origin);
+	void enumerateSurfaces(
+		const Fn<void(not_null<QWaylandSurface*>)> &callback);
 
 private:
 	void addChild(not_null<QWaylandSurface*> surface);
@@ -304,6 +311,7 @@ private:
 
 	const QPointer<QWaylandSurface> _surface;
 	const Fn<void()> _update;
+	const Fn<void(not_null<QWaylandSurface*>)> _added;
 	const SurfaceSeeds *_seeds = nullptr;
 	QWaylandView _view;
 	QPoint _position;
@@ -317,13 +325,16 @@ SurfaceNode::SurfaceNode(
 		not_null<QWaylandSurface*> surface,
 		QWaylandOutput *output,
 		Fn<void()> update,
+		Fn<void(not_null<QWaylandSurface*>)> added,
 		const SurfaceSeeds *seeds)
 : _surface(surface.get())
 , _update(std::move(update))
+, _added(std::move(added))
 , _seeds(seeds)
 , _stack({ this }) {
 	_view.setSurface(surface);
 	_view.setOutput(output);
+	_added(surface);
 
 	base::qt_signal_producer(
 		surface.get(),
@@ -371,11 +382,22 @@ void SurfaceNode::enumerate(
 	}
 }
 
+void SurfaceNode::enumerateSurfaces(
+		const Fn<void(not_null<QWaylandSurface*>)> &callback) {
+	if (_surface) {
+		callback(_surface.data());
+	}
+	for (const auto &child : _children) {
+		child->enumerateSurfaces(callback);
+	}
+}
+
 void SurfaceNode::addChild(not_null<QWaylandSurface*> surface) {
 	auto owned = std::make_unique<SurfaceNode>(
 		surface,
 		_view.output(),
 		_update,
+		_added,
 		_seeds);
 	const auto child = owned.get();
 	if (const auto seed = FindSeed(_seeds, surface)) {
@@ -582,13 +604,183 @@ void CursorShapeManager::wp_cursor_shape_manager_v1_get_tablet_tool_v2(
 	_tools.add(resource->client(), id, resource->version());
 }
 
+class FractionalScales final
+	: public QtWaylandServer::wp_fractional_scale_v1 {
+public:
+	FractionalScales(
+		Fn<void(wl_resource*)> released,
+		Fn<void(wl_resource*)> destroyed);
+
+protected:
+	void wp_fractional_scale_v1_destroy(Resource *resource) override;
+	void wp_fractional_scale_v1_destroy_resource(Resource *resource) override;
+
+private:
+	const Fn<void(wl_resource*)> _released;
+	const Fn<void(wl_resource*)> _destroyed;
+
+};
+
+class FractionalScaleManager final
+	: public QtWaylandServer::wp_fractional_scale_manager_v1 {
+public:
+	FractionalScaleManager(wl_display *display, Fn<qreal()> fallback);
+
+	[[nodiscard]] bool tracks(not_null<QWaylandSurface*> surface) const;
+	[[nodiscard]] auto trackedChanges() const
+		-> rpl::producer<not_null<QWaylandSurface*>>;
+	void setScale(not_null<QWaylandSurface*> surface, qreal scale);
+
+protected:
+	void wp_fractional_scale_manager_v1_destroy(Resource *resource) override;
+	void wp_fractional_scale_manager_v1_get_fractional_scale(
+		Resource *resource,
+		uint32_t id,
+		wl_resource *surface) override;
+
+private:
+	struct Entry {
+		wl_resource *resource = nullptr;
+		uint32_t wanted = 0;
+		uint32_t sent = 0;
+	};
+
+	[[nodiscard]] Entry &entryFor(not_null<QWaylandSurface*> surface);
+	QWaylandSurface *detach(wl_resource *resource);
+	void send(Entry &entry);
+
+	const Fn<qreal()> _fallback;
+	FractionalScales _objects;
+	base::flat_map<QWaylandSurface*, Entry> _entries;
+	rpl::event_stream<not_null<QWaylandSurface*>> _trackedChanges;
+	QObject _guard;
+
+};
+
+FractionalScales::FractionalScales(
+		Fn<void(wl_resource*)> released,
+		Fn<void(wl_resource*)> destroyed)
+: _released(std::move(released))
+, _destroyed(std::move(destroyed)) {
+}
+
+void FractionalScales::wp_fractional_scale_v1_destroy(Resource *resource) {
+	_released(resource->handle);
+	wl_resource_destroy(resource->handle);
+}
+
+void FractionalScales::wp_fractional_scale_v1_destroy_resource(
+		Resource *resource) {
+	_destroyed(resource->handle);
+}
+
+FractionalScaleManager::FractionalScaleManager(
+		wl_display *display,
+		Fn<qreal()> fallback)
+: wp_fractional_scale_manager_v1(display, interfaceVersion())
+, _fallback(std::move(fallback))
+, _objects([=](wl_resource *resource) {
+	if (const auto surface = detach(resource)) {
+		_trackedChanges.fire(surface);
+	}
+}, [=](wl_resource *resource) {
+	// Also called in client teardown, too late to relayout
+	detach(resource);
+}) {
+}
+
+bool FractionalScaleManager::tracks(
+		not_null<QWaylandSurface*> surface) const {
+	const auto i = _entries.find(surface.get());
+	return (i != _entries.end()) && i->second.resource;
+}
+
+auto FractionalScaleManager::trackedChanges() const
+-> rpl::producer<not_null<QWaylandSurface*>> {
+	return _trackedChanges.events();
+}
+
+void FractionalScaleManager::setScale(
+		not_null<QWaylandSurface*> surface,
+		qreal scale) {
+	auto &entry = entryFor(surface);
+	// The scale is sent as the numerator over 120
+	entry.wanted = uint32_t(std::lround(scale * 120));
+	send(entry);
+}
+
+auto FractionalScaleManager::entryFor(not_null<QWaylandSurface*> surface)
+-> Entry& {
+	const auto i = _entries.find(surface.get());
+	if (i != _entries.end()) {
+		return i->second;
+	}
+	QObject::connect(
+		surface.get(),
+		&QWaylandSurface::surfaceDestroyed,
+		&_guard,
+		[=] { _entries.remove(surface.get()); });
+	return _entries[surface.get()];
+}
+
+QWaylandSurface *FractionalScaleManager::detach(wl_resource *resource) {
+	for (auto &[surface, entry] : _entries) {
+		if (entry.resource == resource) {
+			entry.resource = nullptr;
+			entry.sent = 0;
+			return surface;
+		}
+	}
+	return nullptr;
+}
+
+void FractionalScaleManager::send(Entry &entry) {
+	if (entry.resource && entry.wanted && entry.sent != entry.wanted) {
+		entry.sent = entry.wanted;
+		_objects.send_preferred_scale(entry.resource, entry.sent);
+	}
+}
+
+void FractionalScaleManager::wp_fractional_scale_manager_v1_destroy(
+		Resource *resource) {
+	wl_resource_destroy(resource->handle);
+}
+
+void FractionalScaleManager::wp_fractional_scale_manager_v1_get_fractional_scale(
+		Resource *resource,
+		uint32_t id,
+		wl_resource *wlSurface) {
+	const auto surface = QWaylandSurface::fromResource(wlSurface);
+	if (!surface) {
+		return;
+	}
+	auto &entry = entryFor(surface);
+	if (entry.resource) {
+		wl_resource_post_error(
+			resource->handle,
+			error_fractional_scale_exists,
+			"the surface already has a fractional scale object");
+		return;
+	}
+	if (!entry.wanted) {
+		entry.wanted = uint32_t(std::lround(_fallback() * 120));
+	}
+	entry.resource = _objects.add(
+		resource->client(),
+		id,
+		resource->version())->handle;
+	send(entry);
+	_trackedChanges.fire(surface);
+}
+
 } // namespace
 
 class Compositor::Output final : public QWaylandOutput {
 public:
 	Output(
 		not_null<Compositor*> compositor,
-		not_null<Ui::RpWidgetWrap*> widget);
+		not_null<Ui::RpWidgetWrap*> widget,
+		rpl::producer<bool> fractional);
 
 private:
 	QWaylandXdgOutputV1 _xdg;
@@ -621,6 +813,7 @@ public:
 	void dropGrab();
 	void cancelTouch(not_null<QWaylandSeat*> seat);
 	[[nodiscard]] bool touching() const;
+	void sendPreferredScale(not_null<QWaylandSurface*> surface);
 
 	void init(QOpenGLFunctions &f) override;
 	void deinit(QOpenGLFunctions *f) override;
@@ -645,6 +838,7 @@ private:
 	[[nodiscard]] std::vector<not_null<Display*>> displayChain();
 	[[nodiscard]] Display *pointerTarget(QPointF global);
 	void update();
+	void updateFractional();
 	void updateScale(qreal scale);
 	void sendFrameCallbacks();
 	void syncPointer();
@@ -665,6 +859,8 @@ private:
 	QColor _background = Qt::transparent;
 	bool _held = false;
 	rpl::variable<qreal> _scale = 1.;
+	rpl::variable<bool> _fractional = false;
+	rpl::lifetime _fractionalLifetime;
 	rpl::lifetime _scaleLifetime;
 	std::optional<QOpenGLTextureBlitter> _blitter;
 	base::flat_map<SurfaceNode*, Ui::GL::Textures<1>> _textures;
@@ -808,13 +1004,15 @@ struct Compositor::Private {
 	QWaylandView dragIconView;
 	rpl::lifetime dragIconViewLifetime;
 	std::unique_ptr<CursorShapeManager> cursorShapes;
+	std::unique_ptr<FractionalScaleManager> fractionalScales;
 	std::unique_ptr<DataDeviceManager> dataDevices;
 	rpl::lifetime lifetime;
 };
 
 Compositor::Output::Output(
 		not_null<Compositor*> compositor,
-		not_null<Ui::RpWidgetWrap*> widget)
+		not_null<Ui::RpWidgetWrap*> widget,
+		rpl::producer<bool> fractional)
 : QWaylandOutput(compositor, nullptr)
 , _xdg(this, &compositor->_private->xdgOutput) {
 	rpl::combine(
@@ -826,11 +1024,22 @@ Compositor::Output::Output(
 			widget->screenValue(),
 			&QScreen::refreshRate,
 			&QScreen::refreshRateChanged),
-		widget->dprValue()
-	) | rpl::on_next([=](QSize screenSize, qreal refreshRate, qreal ratio) {
-		const auto scale = OutputScale(ratio);
+		widget->dprValue(),
+		widget->dpiValue(),
+		std::move(fractional)
+	) | rpl::on_next([=](
+			QSize screenSize,
+			qreal refreshRate,
+			qreal ratio,
+			qreal dpi,
+			bool fractional) {
+		const auto unit = fractional ? DpiScale(dpi) : UnitScale(ratio);
+		// Only a hint for fractional clients, others round it up too
+		const auto scale = fractional
+			? int(std::ceil(ratio * unit))
+			: OutputScale(ratio);
 		const auto size = QSizeF(screenSize);
-		_xdg.setLogicalSize((size / UnitScale(ratio)).toSize());
+		_xdg.setLogicalSize((size / unit).toSize());
 		const QWaylandOutputMode mode(
 			(size * ratio).toSize(),
 			int(std::floor(refreshRate * 1000)));
@@ -856,12 +1065,19 @@ void Compositor::Display::attach(not_null<Ui::RpWidgetWrap*> widget) {
 	raw->setAttribute(Qt::WA_AcceptTouchEvents);
 	raw->setAcceptDrops(true);
 	if (!_output) {
-		_ownedOutput = base::make_unique_q<Output>(_compositor, widget);
+		_ownedOutput = base::make_unique_q<Output>(
+			_compositor,
+			widget,
+			_fractional.value());
 		_output = _ownedOutput.get();
 	}
 	_scaleLifetime.destroy();
-	widget->dprValue() | rpl::on_next([=](qreal ratio) {
-		updateScale(UnitScale(ratio));
+	rpl::combine(
+		widget->dprValue(),
+		widget->dpiValue(),
+		_fractional.value()
+	) | rpl::on_next([=](qreal ratio, qreal dpi, bool fractional) {
+		updateScale(fractional ? DpiScale(dpi) : UnitScale(ratio));
 	}, _scaleLifetime);
 	const auto filter = [=](not_null<QEvent*> e) {
 		return filterEvent(e);
@@ -897,14 +1113,29 @@ void Compositor::Display::setSurface(QWaylandSurface *surface) {
 	_grab = nullptr;
 	_touch = nullptr;
 	_root = nullptr;
-	if (surface) {
-		_root = std::make_unique<SurfaceNode>(
-			surface,
-			_output,
-			[=] { update(); },
-			_compositor ? &_compositor->_private->seeds : nullptr);
+	_fractionalLifetime.destroy();
+	if (!surface) {
+		update();
+		return;
 	}
-	update();
+	_root = std::make_unique<SurfaceNode>(
+		surface,
+		_output,
+		[=] { update(); },
+		[=](not_null<QWaylandSurface*> added) { sendPreferredScale(added); },
+		_compositor ? &_compositor->_private->seeds : nullptr);
+	const auto scales = _compositor
+		? _compositor->_private->fractionalScales.get()
+		: nullptr;
+	if (scales) {
+		scales->trackedChanges(
+		) | rpl::filter([=](not_null<QWaylandSurface*> changed) {
+			return (changed.get() == surface);
+		}) | rpl::on_next([=] {
+			updateFractional();
+		}, _fractionalLifetime);
+	}
+	updateFractional();
 }
 
 void Compositor::Display::setOrigin(QPoint origin) {
@@ -1183,9 +1414,42 @@ void Compositor::Display::update() {
 	}
 }
 
+void Compositor::Display::updateFractional() {
+	const auto surface = _root ? _root->surface() : nullptr;
+	const auto scales = (surface && _compositor)
+		? _compositor->_private->fractionalScales.get()
+		: nullptr;
+	// Clients with fractional scale lay out in our logical pixels
+	_fractional = scales && scales->tracks(surface);
+	update();
+}
+
 void Compositor::Display::updateScale(qreal scale) {
 	_scale = scale;
+	if (_root) {
+		_root->enumerateSurfaces([=](not_null<QWaylandSurface*> surface) {
+			sendPreferredScale(surface);
+		});
+	}
+	// A named cursor shape has no surface to rescale
+	if (_compositor
+		&& _compositor->_private->cursorDisplay.get() == this
+		&& _compositor->_private->cursorView.surface()) {
+		_compositor->_private->updateCursor();
+	}
 	update();
+}
+
+void Compositor::Display::sendPreferredScale(
+		not_null<QWaylandSurface*> surface) {
+	const auto scales = _compositor
+		? _compositor->_private->fractionalScales.get()
+		: nullptr;
+	if (scales && _widget) {
+		// Buffer pixels per surface unit
+		const auto ratio = _widget->rpWidget()->devicePixelRatio();
+		scales->setScale(surface, ratio * scale());
+	}
 }
 
 void Compositor::Display::sendFrameCallbacks() {
@@ -2243,6 +2507,8 @@ void Compositor::Private::updateCursor() {
 	if (!surface) {
 		widget->setCursor(Qt::BlankCursor);
 		return;
+	} else if (fractionalScales) {
+		fractionalScales->setScale(surface, widget->devicePixelRatio());
 	}
 	cursorView.advance();
 	widget->update();
@@ -2253,9 +2519,7 @@ void Compositor::Private::updateCursor() {
 		return;
 	}
 	const auto source = SourceRect(surface);
-	const auto ratio = std::max(
-		int(std::round(source.width() / size.width())),
-		1);
+	const auto ratio = std::max(source.width() / size.width(), 1.);
 	// QCursor treats a negative hotspot as the image center
 	const auto shift = QPoint(
 		std::max(-cursorHotspot.x(), 0),
@@ -2375,6 +2639,7 @@ void Compositor::Private::trackDragIcon() {
 	if (!display) {
 		return;
 	}
+	display->sendPreferredScale(icon);
 	// The output sends frame callbacks and enter only on repaint
 	base::qt_signal_producer(
 		icon,
@@ -2430,6 +2695,15 @@ Compositor::Compositor(const QByteArray &socketName, bool gpu)
 
 	setSocketName(socketName);
 	create();
+
+	_private->fractionalScales = std::make_unique<FractionalScaleManager>(
+		display(),
+		[=] {
+			const auto embedded = _private->display.get();
+			return embedded
+				? embedded->widget()->rpWidget()->devicePixelRatio()
+				: 1.;
+		});
 
 	const auto seat = defaultSeat();
 	_private->dataDevices = std::make_unique<DataDeviceManager>(
