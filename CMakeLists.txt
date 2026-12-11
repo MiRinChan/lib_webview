@@ -27,8 +27,13 @@ PRIVATE
 
     webview/platform/linux/webview_linux.h
     webview/platform/linux/webview_linux.cpp
+    webview/platform/linux/webview_linux_cef.cpp
+    webview/platform/linux/webview_linux_cef.h
+    webview/platform/linux/webview_linux_cef_storage.h
     webview/platform/linux/webview_linux_compositor.cpp
     webview/platform/linux/webview_linux_compositor.h
+    webview/platform/linux/webview_linux_helper_frame.h
+    webview/platform/linux/webview_linux_helper_ipc.h
     webview/platform/linux/webview_linux_http_server.cpp
     webview/platform/linux/webview_linux_http_server.h
     webview/platform/linux/webview_linux_webkitgtk_library.cpp
@@ -64,8 +69,30 @@ elseif (LINUX)
     include(${cmake_helpers_loc}/external/glib/generate_dbus.cmake)
     generate_dbus(lib_webview org.desktop_app.GtkIntegration.Webview. Webview ${src_loc}/webview/platform/linux/webview_linux_interface.xml)
 
+    target_link_libraries(lib_webview
+    PRIVATE
+        Qt${QT_VERSION_MAJOR}::Network
+    )
+
     target_compile_definitions(lib_webview
     PRIVATE
         G_LOG_DOMAIN="WebView"
     )
+
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        set(_cef_root "${CEF_ROOT}")
+        if (NOT _cef_root)
+            set(_cef_root "$ENV{CEF_ROOT}")
+        endif()
+        if (_cef_root AND EXISTS "${_cef_root}/cmake/FindCEF.cmake")
+            set(CEF_ROOT "${_cef_root}")
+            list(PREPEND CMAKE_MODULE_PATH "${CEF_ROOT}/cmake")
+            find_package(CEF QUIET)
+            if (CEF_FOUND OR CEF_LIBCEF_DLL_WRAPPER_PATH)
+                add_subdirectory(webview/platform/linux/cef)
+                target_link_libraries(lib_webview PRIVATE lib_webview_cef_runtime)
+                target_compile_definitions(lib_webview PRIVATE DESKTOP_APP_CEF_IN_BINARY)
+            endif()
+        endif()
+    endif()
 endif()

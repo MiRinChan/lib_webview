@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desktop App Toolkit <noreply@desktop-app.org>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] Dispatch Linux CEF webview subprocesses from main()
+
+---
+ Telegram/SourceFiles/main.cpp | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/Telegram/SourceFiles/main.cpp b/Telegram/SourceFiles/main.cpp
+index 0000000..1111111 100644
+--- a/Telegram/SourceFiles/main.cpp
++++ b/Telegram/SourceFiles/main.cpp
+@@ -7,10 +7,20 @@ For license and copyright information please follow this link:
+ */
+ #include "core/launcher.h"
+ 
++#if !defined Q_OS_WIN && !defined Q_OS_MAC
++#include "webview/platform/linux/webview_linux_cef.h"
++#endif // !Q_OS_WIN && !Q_OS_MAC
++
+ extern "C" {
+ #include <openssl/crypto.h>
+ } // extern "C"
+ 
+ int main(int argc, char *argv[]) {
++#if !defined Q_OS_WIN && !defined Q_OS_MAC
++	if (const auto result = Webview::Cef::TryExec(argc, argv)) {
++		return *result;
++	}
++#endif // !Q_OS_WIN && !Q_OS_MAC
++
+ 	// OpenSSL's own atexit handler runs OPENSSL_cleanup() on the main thread
+ 	// and frees the library globals while detached background tasks can still
+ 	// be inside OpenSSL, so an ordinary quit can fault on a worker thread.
+-- 
+2.47.0

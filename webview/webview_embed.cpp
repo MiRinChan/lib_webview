@@ -581,7 +581,12 @@ Fn<bool(std::string,bool)> Window::navigationPolicyHandler() const {
 		if (!lower.startsWith(u"http://"_q)
 			&& !lower.startsWith(u"https://"_q)
 			&& !lower.startsWith(u"tonsite://"_q)
-			&& !lower.startsWith(u"ton://"_q)) {
+			&& !lower.startsWith(u"ton://"_q)
+#if !defined Q_OS_WIN && !defined Q_OS_MAC
+			&& !lower.startsWith(u"tg://"_q)
+			&& !lower.startsWith(u"mailto:"_q)
+#endif // !Q_OS_WIN && !Q_OS_MAC
+		) {
 			return false;
 		}
 		auto result = true;
