@@ -219,6 +219,140 @@ void Window::updateTheme(
 			.arg(color.blue())
 			.arg(color.alphaF()).toStdString();
 	};
+#if !defined Q_OS_WIN && !defined Q_OS_MAC
+	const auto thumbColor = u"rgb(%1 %2 %3 / calc(%4 * var(--td-sb-alpha)))"_q
+		.arg(scrollBarBg.red())
+		.arg(scrollBarBg.green())
+		.arg(scrollBarBg.blue())
+		.arg(scrollBarBg.alphaF()).toStdString();
+	const auto function = R"(
+function() {
+	const root = document.documentElement;
+	const parent = document.head || root;
+	if (!parent || !root) {
+		return;
+	}
+	const id = 'td-webview-scrollbar';
+	let style = document.getElementById(id);
+	if (!style) {
+		style = document.createElement('style');
+		style.id = id;
+		parent.append(style);
+	}
+	style.textContent = ' \
+@property --td-sb-alpha { \
+	syntax: "<number>"; \
+	inherits: true; \
+	initial-value: 0; \
+} \
+:where(html) { \
+	--td-sb-alpha: 0; \
+	transition: --td-sb-alpha 0.25s ease; \
+} \
+:where(html.td-sb-visible) { \
+	--td-sb-alpha: 1; \
+	transition: --td-sb-alpha 0.12s ease; \
+} \
+:where(html, body, *)::-webkit-scrollbar { \
+	width: 12px; \
+	height: 12px; \
+	background: transparent; \
+} \
+:where(html, body, *)::-webkit-scrollbar-button { \
+	display: none; \
+	width: 0; \
+	height: 0; \
+} \
+:where(html, body, *)::-webkit-scrollbar-track { \
+	background: transparent; \
+} \
+:where(html, body, *)::-webkit-scrollbar-corner { \
+	background: transparent; \
+} \
+:where(html, body, *)::-webkit-scrollbar-thumb { \
+	border: 4px solid transparent; \
+	background-clip: content-box; \
+	border-radius: 0; \
+	background-color: )" + thumbColor + R"(; \
+} \
+:where(html, body, *)::-webkit-scrollbar-thumb:hover, \
+:where(html, body, *)::-webkit-scrollbar-thumb:active { \
+	background-color: )" + wrap(scrollBarBgOver) + R"(; \
+} \
+';
+	if (!window.__tdScrollbarBound) {
+		window.__tdScrollbarBound = true;
+		let hovering = false;
+		let scrolling = false;
+		let scrollTimer = 0;
+		const sync = () => {
+			root.classList.toggle('td-sb-visible', hovering || scrolling);
+		};
+		const overScrollbar = (e) => {
+			if ((root.scrollHeight > root.clientHeight && e.clientX >= root.clientWidth)
+				|| (root.scrollWidth > root.clientWidth && e.clientY >= root.clientHeight)) {
+				return true;
+			}
+			for (let el = e.target instanceof Element ? e.target : null;
+					el && el !== root;
+					el = el.parentElement) {
+				const rect = el.getBoundingClientRect();
+				if ((el.offsetWidth > el.clientWidth
+						&& el.scrollHeight > el.clientHeight
+						&& e.clientX >= rect.left + el.clientLeft + el.clientWidth)
+					|| (el.offsetHeight > el.clientHeight
+						&& el.scrollWidth > el.clientWidth
+						&& e.clientY >= rect.top + el.clientTop + el.clientHeight)) {
+					return true;
+				}
+			}
+			return false;
+		};
+		document.addEventListener('mousemove', (e) => {
+			const next = overScrollbar(e);
+			if (next !== hovering) {
+				hovering = next;
+				sync();
+			}
+		}, { passive: true, capture: true });
+		document.addEventListener('mouseleave', () => {
+			if (hovering) {
+				hovering = false;
+				sync();
+			}
+		});
+		window.addEventListener('blur', () => {
+			if (hovering) {
+				hovering = false;
+				sync();
+			}
+		});
+		document.addEventListener('scroll', () => {
+			if (!scrolling) {
+				scrolling = true;
+				sync();
+			}
+			clearTimeout(scrollTimer);
+			scrollTimer = setTimeout(() => {
+				scrolling = false;
+				sync();
+			}, 700);
+		}, { passive: true, capture: true });
+	}
+}
+)";
+	_webview->initAllFrames(
+		"(function() {"
+		"const apply = " + function + ";"
+		"if (document.readyState === 'loading') {"
+		"document.addEventListener('DOMContentLoaded', apply, { once: true });"
+		"}"
+		"if (document.head || document.documentElement) {"
+		"apply();"
+		"}"
+		"})();");
+	_webview->eval("(" + function + "());");
+#else // !Q_OS_WIN && !Q_OS_MAC
 	const auto function = R"(
 function() {
 	const style = document.createElement('style');
@@ -251,6 +385,7 @@ function() {
 		+ function
 		+ ", false);");
 	_webview->eval("(" + function + "());");
+#endif // !Q_OS_WIN && !Q_OS_MAC
 #endif
 	_webview->setOpaqueBg(opaqueBg);
 }
