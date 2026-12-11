@@ -22,10 +22,14 @@ namespace Webview {
 
 class Compositor : public QWaylandQuickCompositor {
 public:
-	Compositor(const QByteArray &socketName = {}, bool gpu = true);
+	Compositor(
+		const QByteArray &socketName = {},
+		bool gpu = true,
+		bool multiWidget = false);
 	~Compositor();
 
 	void setWidget(QQuickWidget *widget);
+	void registerWidget(QString appId, QQuickWidget *widget);
 
 private:
 	class Output;

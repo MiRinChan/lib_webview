@@ -12,13 +12,17 @@
 #include "base/qt_signal_producer.h"
 #include "base/event_filter.h"
 
+#include <QtGui/QScreen>
 #include <QtQuickWidgets/QQuickWidget>
+#include <QtWaylandCompositor/QWaylandOutputMode>
 #include <QtWaylandCompositor/QWaylandXdgSurface>
 #include <QtWaylandCompositor/QWaylandXdgOutputV1>
 #include <QtWaylandCompositor/QWaylandQuickOutput>
 #include <QtWaylandCompositor/QWaylandQuickShellSurfaceItem>
 
 #include <wayland-server-core.h>
+
+#include <cmath>
 
 namespace Webview {
 
@@ -29,6 +33,8 @@ struct Compositor::Private {
 	}
 
 	QPointer<QQuickWidget> widget;
+	base::flat_map<QString, QPointer<QQuickWidget>> widgets;
+	bool multiWidget = false;
 	QWaylandXdgShell shell;
 	QWaylandXdgOutputManagerV1 xdgOutput;
 	base::unique_qptr<Output> output;
@@ -66,6 +72,33 @@ public:
 		setWindow(window ? window : &_ownedWindow.emplace());
 		setScaleFactor(this->window()->devicePixelRatio());
 		setSizeFollowsWindow(true);
+		const auto syncRefreshRate = [this] {
+			const auto screen = this->window()->screen();
+			const auto targetRefresh = (screen && screen->refreshRate() > 1.0)
+				? int(std::lround(screen->refreshRate() * 1000.0))
+				: 60000;
+			const auto cur = currentMode();
+			if (cur.isValid()
+				&& !cur.size().isEmpty()
+				&& cur.refreshRate() != targetRefresh) {
+				const auto updated = QWaylandOutputMode(
+					cur.size(),
+					targetRefresh);
+				addMode(updated, true);
+				setCurrentMode(updated);
+			}
+		};
+		rpl::merge(
+			base::qt_signal_producer(
+				this,
+				&QWaylandOutput::currentModeChanged
+			),
+			base::qt_signal_producer(
+				this->window(),
+				&QWindow::screenChanged
+			) | rpl::to_empty
+		) | rpl::on_next(syncRefreshRate, _lifetime);
+		syncRefreshRate();
 		this->window()->setProperty("output", QVariant::fromValue(this));
 #if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
 		base::install_event_filter(this, this->window(), [=](
@@ -272,12 +305,47 @@ Compositor::Chrome::Chrome(
 	}
 }
 
-Compositor::Compositor(const QByteArray &socketName, bool gpu)
+Compositor::Compositor(const QByteArray &socketName, bool gpu, bool multiWidget)
 : _private(std::make_unique<Private>(this)) {
+	_private->multiWidget = multiWidget;
 	connect(&_private->shell, &QWaylandXdgShell::toplevelCreated, [=](
 			QWaylandXdgToplevel *toplevel,
 			QWaylandXdgSurface *xdgSurface) {
-		if (!_private->output || _private->output->chrome()) {
+		if (_private->multiWidget) {
+			const auto attach = [=] {
+				if (toplevel->appId().isEmpty()
+					|| xdgSurface->property("window").isValid()) {
+					return;
+				}
+				const auto i = _private->widgets.find(toplevel->appId());
+				const auto widget = (i != end(_private->widgets))
+					? i->second
+					: QPointer<QQuickWidget>();
+				if (widget) {
+					const auto output = new Output(this, widget->quickWindow());
+					output->setXdgSurface(xdgSurface);
+					xdgSurface->setProperty(
+						"webviewWidget",
+						QVariant::fromValue(widget));
+					connect(
+						xdgSurface,
+						&QObject::destroyed,
+						output,
+						&QObject::deleteLater);
+				} else {
+					const auto output = new Output(this, xdgSurface);
+					output->chrome()->surfaceCompleted() | rpl::on_next([=] {
+						output->window()->show();
+					}, _private->lifetime);
+				}
+			};
+			connect(
+				toplevel,
+				&QWaylandXdgToplevel::appIdChanged,
+				xdgSurface,
+				attach);
+			attach();
+		} else if (!_private->output || _private->output->chrome()) {
 			const auto output = new Output(this, xdgSurface);
 
 			output->chrome()->surfaceCompleted() | rpl::on_next([=] {
@@ -291,9 +359,18 @@ Compositor::Compositor(const QByteArray &socketName, bool gpu)
 	connect(&_private->shell, &QWaylandXdgShell::popupCreated, [=](
 			QWaylandXdgPopup *popup,
 			QWaylandXdgSurface *xdgSurface) {
-		const auto widget = _private->widget;
+		if (!popup->parentXdgSurface()) {
+			return;
+		}
+		const auto widget = _private->multiWidget
+			? qvariant_cast<QPointer<QQuickWidget>>(
+				popup->parentXdgSurface()->property("webviewWidget"))
+			: _private->widget;
 		const auto parent = qvariant_cast<QQuickWindow*>(
 			popup->parentXdgSurface()->property("window"));
+		if (!parent) {
+			return;
+		}
 		const auto output = qvariant_cast<Output*>(
 			parent->property("output"));
 		const auto window = new QQuickWindow;
@@ -343,6 +420,14 @@ Compositor::~Compositor() {
 	for (const auto output : outputs()) {
 		delete output;
 	}
+}
+
+void Compositor::registerWidget(QString appId, QQuickWidget *widget) {
+	_private->multiWidget = true;
+	_private->widgets[appId] = widget;
+	connect(widget, &QObject::destroyed, this, [=, this] {
+		_private->widgets.remove(appId);
+	});
 }
 
 void Compositor::setWidget(QQuickWidget *widget) {
